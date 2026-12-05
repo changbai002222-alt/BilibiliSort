@@ -91,6 +91,34 @@ flowchart TD
 在桌面版选择源收藏夹，点击「智能分析（预览）」，再选择「复制」或「移动」，确认后点击「一键归类到 B 站」。
 复制是默认选项，保留原夹内的收藏。移动只允许写入自己名下可确认的私密收藏夹，会先复制并核对目标条目，再从原夹移出对应视频，不会删除收藏夹。目标夹和原夹相同则不移动。遇到部分失败时，请先刷新 B 站确认进度，再重新分析。
 
+## AI 工具版（不需要额外的大模型 API Key）
+
+桌面版继续用 `app_gui.py`；AI 版用 `bilisort_agent.py` 和 [Skill](.agents/skills/bilisort/SKILL.md)。两者共用 B 站收藏操作，AI 版不运行内置分类器：调用它的助手读取结果并按你的需求判断。
+
+在仓库根目录运行以下命令。凭证保存在运行工具的电脑上，可复用同一仓库目录下的桌面版登录；没登录时由账号主人扫码。在非 Windows 的电脑上，请在扫码等待期间打开项目目录里的 `bili_login_qr.png`。
+
+```bash
+python -m pip install -r requirements-agent.txt
+python bilisort_agent.py login
+python bilisort_agent.py folders
+python bilisort_agent.py videos 123 --limit 40
+python bilisort_agent.py details 456
+python bilisort_agent.py details 456 --subtitles
+python bilisort_agent.py preview plan.json
+python bilisort_agent.py apply plan.json --confirm PREVIEW_ID
+```
+
+把示例 ID 换成 `folders` 和 `videos` 返回的值。读取和预览不会改 B 站收藏；字幕查询仅尝试获取已有首分 P 字幕的节选，不下载音视频，不保证每个视频都有字幕。计划是 JSON 数组，例如：
+
+```json
+[
+  {"source_id": 123, "aid": 456, "new_folder": "嵌入式与硬件实作"},
+  {"source_id": 123, "aid": 789, "target_id": 321}
+]
+```
+
+确认计划后才使用预览编号执行。每次只向确认的自有私密收藏夹移动，先核对目标再移出源夹，不删除收藏夹。如果输出 `incomplete`（退出码 3），表示可能有部分写入，先核对再重新规划。不要提交包含私人收藏的计划文件或扫码凭证。
+
 ## 🔒 隐私与安全声明
 
 - **本地存储**：您的登录凭证（Cookies）和 API Key 仅保存在您本地设备上（`bilibili_cookie.json` 和 `app_config.json`），绝不上传到任何第三方服务器。
