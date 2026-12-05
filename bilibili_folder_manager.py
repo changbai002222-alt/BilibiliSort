@@ -110,6 +110,79 @@ class BilibiliFolderManager:
                 break
         return aids
 
+    def _read_folder_items(self, media_id: int, *, all_items: bool = False) -> set:
+        """分页校验。任何一页读取失败都抛错，不把失败当空收藏夹。"""
+        items = set()
+        for page in range(1, 1001):
+            url = "https://api.bilibili.com/x/v3/fav/resource/list"
+            result = self.sync_client.session.get(
+                url, params={"media_id": media_id, "pn": page, "ps": 20}, timeout=10
+            ).json()
+            data = result.get("data")
+            if result.get("code") != 0 or not isinstance(data, dict):
+                raise RuntimeError(f"无法校验收藏夹 {media_id}（第 {page} 页）")
+            medias = data.get("medias")
+            has_more = data.get("has_more")
+            if ("medias" not in data or (medias is not None and not isinstance(medias, list))
+                    or not isinstance(has_more, bool)):
+                raise RuntimeError(f"收藏夹 {media_id} 返回格式异常")
+            if not medias and has_more:
+                raise RuntimeError(f"收藏夹 {media_id} 分页数据不完整")
+            for item in medias or []:
+                if not isinstance(item, dict) or not isinstance(item.get("id"), int):
+                    raise RuntimeError(f"收藏夹 {media_id} 条目格式异常")
+                kind = item.get("type")
+                if all_items and (kind != 2 or item.get("title") == "已失效视频" or item.get("attr", 0) != 0):
+                    raise RuntimeError("源收藏夹含失效条目或非视频内容，已保留原夹")
+                if kind == 2 and item.get("title") != "已失效视频" and item.get("attr", 0) == 0:
+                    items.add(item["id"])
+            if not has_more:
+                return items
+            time.sleep(0.08)
+        raise RuntimeError(f"收藏夹 {media_id} 超过校验页数上限")
+
+    def batch_move_to_folder(self, src_media_id: int, tar_media_id: int, aids: List[int]) -> bool:
+        """先复制，再逐批核对目标，最后仅取消原夹中的对应收藏。"""
+        if not self.csrf:
+            raise RuntimeError("缺少 csrf 凭证")
+        if src_media_id == tar_media_id:
+            return True
+        aids = list(dict.fromkeys(aids))
+        if not aids:
+            return True
+        wanted = set(aids)
+        folders = {f["id"]: f for f in self.sync_client.get_favorite_folders()}
+        attr = folders.get(tar_media_id, {}).get("attr")
+        if src_media_id not in folders or not isinstance(attr, int) or not attr & 1:
+            raise RuntimeError("移动仅允许写入已确认的自有私密收藏夹")
+        source = self._read_folder_items(src_media_id)
+        target = self._read_folder_items(tar_media_id)
+        if not wanted <= (source | target):
+            raise RuntimeError("预览与收藏夹内容不一致，请重新分析")
+        if missing := wanted - target:
+            if not self.batch_copy_to_folder(src_media_id, tar_media_id, sorted(missing)):
+                return False
+            if not wanted <= self._read_folder_items(tar_media_id):
+                return False
+        removable = sorted(wanted & source)
+        for i in range(0, len(removable), 20):
+            chunk = removable[i:i + 20]
+            if not set(chunk) <= self._read_folder_items(tar_media_id):
+                return False
+            try:
+                result = self.sync_client.session.post(
+                    "https://api.bilibili.com/x/v3/fav/resource/batch-del",
+                    data={"media_id": src_media_id, "resources": ",".join(f"{aid}:2" for aid in chunk),
+                          "platform": "web", "csrf": self.csrf},
+                    timeout=10,
+                ).json()
+                if result.get("code") != 0:
+                    return False
+            except requests.RequestException:
+                return False
+            time.sleep(0.15)
+        return not (wanted & self._read_folder_items(src_media_id)) and wanted <= self._read_folder_items(tar_media_id)
+
     def create_folder(self, title: str, intro: str = "由智能助理自动分类整理", privacy: int = 1) -> Optional[int]:
         if not self.csrf:
             raise Exception("缺少 csrf 凭据，请重新扫码登录")
@@ -218,17 +291,20 @@ class BilibiliFolderManager:
             f_info = folders_map.get(fid, {})
             title = f_info.get("title", f"ID:{fid}")
 
-            # 1. 抓取该文件夹下所有视频
-            if log_callback: log_callback(f"[{idx}/{total}] 正在读取【{title}】中的所有视频...")
-            aids = self.get_all_folder_aids(fid)
-
-            # 2. 复制回默认收藏夹
-            if aids:
-                if log_callback: log_callback(f"  -> 正在将 {len(aids)} 个视频安全合并回【{target_name}】...")
-                self.batch_copy_to_folder(src_media_id=fid, tar_media_id=target_media_id, aids=aids)
-                restored_vids_count += len(aids)
-            else:
-                if log_callback: log_callback(f"  -> 【{title}】为空文件夹，无需搬运视频")
+            try:
+                if fid not in folders_map or target_folder is None:
+                    raise RuntimeError("未能确认源或目标收藏夹")
+                aids = self._read_folder_items(fid, all_items=True)
+                if aids and (not self.batch_copy_to_folder(fid, target_media_id, sorted(aids))
+                             or not aids <= self._read_folder_items(target_media_id)):
+                    raise RuntimeError("未能确认目标夹收到了所有视频")
+                if self._read_folder_items(fid, all_items=True) != aids:
+                    raise RuntimeError("原收藏夹内容已变化")
+            except Exception as exc:
+                if log_callback: log_callback(f"⚠️ 保留【{title}】：{exc}")
+                if progress_callback: progress_callback(idx / total)
+                continue
+            restored_vids_count += len(aids)
 
             # 3. 删除该分类文件夹
             if log_callback: log_callback(f"  -> 正在从 B 站删除收藏夹【{title}】...")
