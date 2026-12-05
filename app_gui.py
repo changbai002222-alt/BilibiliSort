@@ -251,6 +251,14 @@ class CuteBiliSortApp(ctk.CTk):
         self.action_frame = ctk.CTkFrame(self.main_frame, corner_radius=16, fg_color=CARD_INNER, border_width=1, border_color="#363242")
         self.action_frame.grid(row=0, column=0, sticky="ew", padx=16, pady=16)
 
+        self.transfer_mode = tk.StringVar(value="copy")
+        transfer_frame = ctk.CTkFrame(self.action_frame, fg_color="transparent")
+        transfer_frame.pack(side="top", fill="x", padx=14, pady=(10, 0))
+        ctk.CTkRadioButton(transfer_frame, text="复制（保留原收藏）", variable=self.transfer_mode,
+                           value="copy").pack(side="left", padx=(0, 14))
+        ctk.CTkRadioButton(transfer_frame, text="移动（从原夹移出）", variable=self.transfer_mode,
+                           value="move").pack(side="left")
+
         self.analyze_btn = ctk.CTkButton(
             self.action_frame, 
             text="🔍 智能分析 (预览)", 
@@ -899,14 +907,18 @@ class CuteBiliSortApp(ctk.CTk):
                         progress_callback=prog_cb
                     )
 
-                    self.log(f"🎉 还原清理完成！共合并 {res['restored_videos']} 个视频回【{default_folder['title']}】，删除了 {res['deleted_folders']} 个分类收藏夹。")
+                    removed = res["deleted_folders"]
+                    skipped = len(selected) - removed
+                    summary = (f"已核对到 {res['restored_videos']} 条视频在目标夹，"
+                               f"已删除 {removed} 个原收藏夹，{skipped} 个未删除。")
+                    self.log(summary)
                     self._reload_folders()
 
                     def show_done():
-                        messagebox.showinfo(
-                            "还原完成", 
-                            f"🎉 恭喜！已成功将 {res['restored_videos']} 个视频安全放回【{default_folder['title']}】！\n\n已成功删除 {res['deleted_folders']} 个分类收藏夹，您的 B 站收藏夹已恢复清爽！"
-                        )
+                        if skipped:
+                            messagebox.showwarning("部分收藏夹未删除", summary + "请查看日志。")
+                        else:
+                            messagebox.showinfo("还原完成", summary)
                         win.destroy()
 
                     win.after(0, show_done)
@@ -946,6 +958,8 @@ class CuteBiliSortApp(ctk.CTk):
         limit = 999999 if is_all else int(self.count_slider.get())
         selected_idx = self.folder_combo.cget("values").index(self.folder_combo.get())
         src_folder = self.folders_cache[selected_idx]
+        self.preview_source = src_folder.copy()
+        self.categorized_results = {}
 
         self.analyze_btn.configure(state="disabled")
         self.sync_btn.configure(state="disabled")
@@ -1099,67 +1113,81 @@ class CuteBiliSortApp(ctk.CTk):
                 v_lbl.pack(fill="x", padx=10, pady=3)
 
     def start_sync(self):
-        if not self.categorized_results:
+        if not self.categorized_results or not getattr(self, "preview_source", None):
             return
 
+        src = self.preview_source
+        mode = self.transfer_mode.get()
+        moving = mode == "move"
+        label = "移动" if moving else "复制"
+        plan = {}
+        assigned = set()
+        for category, videos in self.categorized_results.items():
+            ids = list(dict.fromkeys(v["aid"] for v in videos if v.get("aid")))
+            if moving and assigned.intersection(ids):
+                messagebox.showwarning("无法移动", "同一视频被分到了多个目标夹，请重新分析或选择复制。")
+                return
+            assigned.update(ids)
+            if ids:
+                plan[category] = ids
+        if not plan:
+            return
+        detail = ("仅使用私密目标夹；确认目标夹收到后才从原夹移除。原收藏夹不会删除。"
+                  if moving else "原收藏夹里的视频会保留。")
         if not messagebox.askyesno(
-            "确认同步", 
-            f"系统即将在您的 B 站账号中新建对应的 {len(self.categorized_results)} 个分类收藏夹，并将 {len(self.current_videos_raw)} 个视频归入其中。\n\n是否立即开始？"
+            f"确认{label}收藏",
+            f"来源：{src['title']}\n将在此预览的 {len(plan)} 个分类中{label} {len(assigned)} 个视频。\n{detail}\n\n现在执行吗？"
         ):
             return
 
         self.sync_btn.configure(state="disabled")
         self.analyze_btn.configure(state="disabled")
-        self.status_tip.configure(text="🚀 正在向 B 站同步创建文件夹并复制视频...", text_color=THEME_YELLOW)
+        self.restore_btn.configure(state="disabled")
+        self.status_tip.configure(text=f"正在{label}收藏…", text_color=THEME_YELLOW)
         self.progress_bar.set(0)
 
+        def finish(ok, failures):
+            self.analyze_btn.configure(state="normal")
+            self.restore_btn.configure(state="normal")
+            self.sync_btn.configure(state="disabled" if moving else "normal")
+            if moving:
+                self.categorized_results = {}
+            if failures:
+                self.status_tip.configure(text=f"{label}未全部确认", text_color=THEME_YELLOW)
+                messagebox.showwarning(
+                    f"{label}未全部确认",
+                    f"已确认 {ok} 个分类。请刷新 B 站核对以下分类，不要直接重复提交：\n"
+                    + "\n".join(failures),
+                )
+            else:
+                self.status_tip.configure(text=f"{label}完成", text_color=THEME_GREEN)
+                messagebox.showinfo(f"{label}完成", f"已处理 {ok} 个分类。")
+
         def run_sync_thread():
+            ok = 0
+            failures = []
             try:
-                selected_idx = self.folder_combo.cget("values").index(self.folder_combo.get())
-                src_folder = self.folders_cache[selected_idx]
                 all_folders = {f["title"]: f["id"] for f in self.user_sync.get_favorite_folders()}
-
-                total_cats = len(self.categorized_results)
-                for cur_idx, (cat, vids) in enumerate(self.categorized_results.items(), 1):
-                    tar_id = all_folders.get(cat)
-                    if not tar_id:
-                        self.log(f"正在创建新收藏夹: 【{cat}】...")
-                        tar_id = self.folder_manager.create_folder(title=cat, intro="BiliSort智能整理", privacy=1)
-                        if tar_id:
-                            all_folders[cat] = tar_id
-
-                    if not tar_id:
-                        self.log(f"[跳过] 无法获取【{cat}】ID")
-                        continue
-
-                    aids = [v["aid"] for v in vids if v.get("aid")]
-                    self.log(f"正在将 {len(aids)} 个视频批量复制至【{cat}】...")
-                    ok = self.folder_manager.batch_copy_to_folder(
-                        src_media_id=src_folder["id"],
-                        tar_media_id=tar_id,
-                        aids=aids
-                    )
-                    if ok:
-                        self.log(f"✅ 成功将 {len(aids)} 个视频批量归入【{cat}】！")
-                    else:
-                        self.log(f"⚠️ 分类【{cat}】部分视频复制失败或已在其中")
-
-                    self.progress_bar.set(cur_idx / total_cats)
-                    time.sleep(0.5)
-
-                self.log("🎉 全部同步成功！手机 B 站 APP 我的收藏中已更新！")
-                self.after(0, lambda: messagebox.showinfo(
-                    "同步成功", 
-                    "🎉 恭喜！全部视频已成功分类并同步至您的 B 站账号！\n\n您可以打开手机哔哩哔哩 APP【我的】->【我的收藏】刷新查看！"
-                ))
-                self.status_tip.configure(text="🎉 全部归类同步完成！", text_color="#10B981")
-
-            except Exception as e:
-                self.log(f"同步异常: {e}")
-                self.status_tip.configure(text=f"同步出错: {e}", text_color="#EF4444")
-            finally:
-                self.sync_btn.configure(state="normal")
-                self.analyze_btn.configure(state="normal")
+                for i, (category, aids) in enumerate(plan.items(), 1):
+                    try:
+                        target = all_folders.get(category)
+                        if not target:
+                            target = self.folder_manager.create_folder(category, intro="BiliSort智能整理", privacy=1)
+                        if not target:
+                            raise RuntimeError("未找到或无法创建目标收藏夹")
+                        if target != src["id"]:
+                            transfer = (self.folder_manager.batch_move_to_folder if moving
+                                        else self.folder_manager.batch_copy_to_folder)
+                            if not transfer(src["id"], target, aids):
+                                raise RuntimeError("B 站未能确认所有条目")
+                        ok += 1
+                        self.after(0, lambda c=category: self.log(f"✅ 已处理【{c}】"))
+                    except Exception as exc:
+                        failures.append(f"【{category}】{exc}")
+                    self.after(0, lambda p=i / len(plan): self.progress_bar.set(p))
+            except Exception as exc:
+                failures.append(str(exc))
+            self.after(0, lambda: finish(ok, failures))
 
         threading.Thread(target=run_sync_thread, daemon=True).start()
 
