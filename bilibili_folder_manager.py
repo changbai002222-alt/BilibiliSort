@@ -19,10 +19,10 @@ if sys.platform.startswith("win"):
 class BilibiliFolderManager:
     """B站收藏夹智能分类与整理器 (免 API Key，多维特征融合优化版)"""
 
-    def __init__(self):
+    def __init__(self, *, with_classifier: bool = True):
         self.sync_client = BilibiliUserSync()
         self.csrf = self._get_csrf()
-        self.classifier = EnhancedSemanticClassifier()
+        self.classifier = EnhancedSemanticClassifier() if with_classifier else None
 
     def _get_csrf(self) -> Optional[str]:
         if os.path.exists(COOKIE_FILE):
@@ -110,9 +110,8 @@ class BilibiliFolderManager:
                 break
         return aids
 
-    def _read_folder_items(self, media_id: int, *, all_items: bool = False) -> set:
-        """分页校验。任何一页读取失败都抛错，不把失败当空收藏夹。"""
-        items = set()
+    def iter_folder_items(self, media_id: int):
+        """逐页读取收藏条目；响应不完整时抛错。"""
         for page in range(1, 1001):
             url = "https://api.bilibili.com/x/v3/fav/resource/list"
             result = self.sync_client.session.get(
@@ -131,15 +130,24 @@ class BilibiliFolderManager:
             for item in medias or []:
                 if not isinstance(item, dict) or not isinstance(item.get("id"), int):
                     raise RuntimeError(f"收藏夹 {media_id} 条目格式异常")
-                kind = item.get("type")
-                if all_items and (kind != 2 or item.get("title") == "已失效视频" or item.get("attr", 0) != 0):
-                    raise RuntimeError("源收藏夹含失效条目或非视频内容，已保留原夹")
-                if kind == 2 and item.get("title") != "已失效视频" and item.get("attr", 0) == 0:
-                    items.add(item["id"])
+                yield item
             if not has_more:
-                return items
+                return
             time.sleep(0.08)
         raise RuntimeError(f"收藏夹 {media_id} 超过校验页数上限")
+
+    @staticmethod
+    def is_movable_video(item):
+        return item.get("type") == 2 and item.get("title") != "已失效视频" and item.get("attr", 0) == 0
+
+    def _read_folder_items(self, media_id: int, *, all_items: bool = False) -> set:
+        items = set()
+        for item in self.iter_folder_items(media_id):
+            if self.is_movable_video(item):
+                items.add(item["id"])
+            elif all_items:
+                raise RuntimeError("源收藏夹含失效条目或非视频内容，已保留原夹")
+        return items
 
     def batch_move_to_folder(self, src_media_id: int, tar_media_id: int, aids: List[int]) -> bool:
         """先复制，再逐批核对目标，最后仅取消原夹中的对应收藏。"""
@@ -183,7 +191,8 @@ class BilibiliFolderManager:
             time.sleep(0.15)
         return not (wanted & self._read_folder_items(src_media_id)) and wanted <= self._read_folder_items(tar_media_id)
 
-    def create_folder(self, title: str, intro: str = "由智能助理自动分类整理", privacy: int = 1) -> Optional[int]:
+    def create_folder(self, title: str, intro: str = "由智能助理自动分类整理", privacy: int = 1, *, track_created: bool = True,
+                      reuse_existing: bool = True) -> Optional[int]:
         if not self.csrf:
             raise Exception("缺少 csrf 凭据，请重新扫码登录")
 
@@ -199,13 +208,15 @@ class BilibiliFolderManager:
         if res.get("code") == 0:
             folder_id = res.get("data", {}).get("id")
             print(f"[创建成功] 新建收藏夹【{title}】，ID: {folder_id}")
-            self.record_created_folder(folder_id, title)
+            if folder_id and track_created:
+                self.record_created_folder(folder_id, title)
             return folder_id
-        elif res.get("code") == 11203: # 收藏夹已存在
+        elif res.get("code") == 11203 and reuse_existing: # 收藏夹已存在
             folders = self.sync_client.get_favorite_folders()
             for f in folders:
                 if f["title"] == title:
-                    self.record_created_folder(f["id"], title)
+                    if track_created:
+                        self.record_created_folder(f["id"], title)
                     return f["id"]
         else:
             print(f"[创建失败] 错误: {res.get('message')}")
